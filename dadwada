@@ -1,0 +1,1298 @@
+-- LocalScript in StarterPlayerScripts or StarterGui
+
+local Players = game:GetService("Players")
+local VIM = game:GetService("VirtualInputManager")
+local RunService = game:GetService("RunService")
+local RS = game:GetService("ReplicatedStorage")
+local UIS = game:GetService("UserInputService")
+local TS = game:GetService("TweenService")
+
+local plr = Players.LocalPlayer
+local hrp, humanoid, cam
+
+local function refreshChar(char)
+	hrp      = char:WaitForChild("HumanoidRootPart")
+	humanoid = char:WaitForChild("Humanoid")
+	cam      = workspace.CurrentCamera
+end
+
+if plr.Character then refreshChar(plr.Character) end
+plr.CharacterAdded:Connect(refreshChar)
+cam = workspace.CurrentCamera
+
+local sellRemote = RS:WaitForChild("Remotes"):WaitForChild("ClientSellRequest")
+local shopRemote = RS:WaitForChild("Remotes"):WaitForChild("ShopPurchaseRequest")
+local crates     = workspace:WaitForChild("SpawnedCrates")
+
+-- VAULT ZONES
+local VAULTS = {
+	{x=-576,  y=70,  z=1056, name="Rooftop :Z1"},
+	{x=-952,  y=136, z=2554, name="Airfield Vault :Z2"},
+	{x=-816,  y=64,  z=1247, name="Missle Silo :Z2"},
+	{x=-688,  y=193, z=2032, name="Ice Vault :Z2"},
+	{x=-69,   y=47,  z=909,  name="Cave Vault :Z1"},
+	{x=-657,  y=6,   z=873,  name="Small Factory :Z1"},
+	{x=640,   y=2,   z=1238, name="Small Airfield :Z1"},
+	{x=-230,  y=1,   z=841,  name="Small Tent :Z1"},
+}
+local VAULT_RADIUS = 14
+
+local function inVault(crate)
+	local pos
+	local root = crate:FindFirstChild("Root")
+	if root and root:IsA("BasePart") then
+		pos = root.Position
+	else
+		for _, p in ipairs(crate:GetDescendants()) do
+			if p:IsA("BasePart") then pos = p.Position break end
+		end
+	end
+	if not pos then return false end
+	for _, z in ipairs(VAULTS) do
+		if (pos - Vector3.new(z.x, z.y, z.z)).Magnitude <= VAULT_RADIUS then
+			return true
+		end
+	end
+	return false
+end
+
+-- SETTINGS
+local S = {
+	SELL_INTERVAL=1, MAX_SLOTS=20, STAND_OFFSET=3,
+	TP_SETTLE=0.05, OPEN_WAIT=0.8, COLLECT_WAIT=0.03,
+	COLLECT_TRIPS=5, E_PRESS_WAIT=0.03, STUCK_TIMEOUT=15,
+	CRATE_RUN_DURATION=10, WAYPOINT_REST=3, WAYPOINT_TP_COUNT=10,
+	NUM_WORKERS=1, OPEN_ATTEMPTS_BASE=4, WAYPOINT_TP_INTERVAL=0.05,
+}
+
+-- CONFIG
+local CONFIG_FILE = "ArmoryAutoFarm_config.json"
+
+local function getConfigData()
+	return {
+		S=S, VAULT_RADIUS=VAULT_RADIUS,
+		rOn=rOn, shopOn=shopOn,
+		flySpd=flySpd, hbSize=hbSize, hbOpac=hbOpac,
+		blEnabled=blEnabled,
+	}
+end
+
+-- STATE
+local WP         = nil
+local blacklist  = {}
+local blEnabled  = true
+local locked     = {}
+local crateRun   = false
+local cratePause = false
+local sellRun    = false
+local shopRun    = false
+local guiVis     = true
+local tSold      = 0
+local tBought    = 0
+local tCrates    = 0
+local activeW    = 0
+local wpSpam     = false
+local scriptT    = tick()
+
+-- CHEATS
+local flyOn    = false
+local noclipOn = false
+local hitboxOn = false
+local flySpd   = 50
+local hbSize   = 10
+local hbOpac   = 0
+local flyConn, noclipConn, hitboxConn
+local flyBV, flyBG
+local expanded = {}
+local hbBoxes  = {}
+local KB = {fly=Enum.KeyCode.F, noclip=Enum.KeyCode.N, hitbox=Enum.KeyCode.H}
+local binding  = nil
+
+-- RARITIES — Purple added back as id 4, rest shift
+local RARITIES = {
+	{id=1, name="Grey",         color=Color3.fromRGB(180,180,180), sol="Solution1"},
+	{id=2, name="Green",        color=Color3.fromRGB(80,200,80),   sol="Solution2"},
+	{id=3, name="Blue",         color=Color3.fromRGB(80,160,255),  sol="Solution3"},
+	{id=4, name="Purple",       color=Color3.fromRGB(180,80,255),  sol=nil},        -- no solution
+	{id=5, name="Gold",         color=Color3.fromRGB(255,200,0),   sol="Solution4"},
+	{id=6, name="Mythic",       color=Color3.fromRGB(180,20,20),   sol="Solution5"},
+	{id=7, name="Divine",       color=Color3.fromRGB(240,240,255), sol="Solution6"},
+	{id=8, name="Transcendent", color=Color3.fromRGB(0,220,255),   sol="Solution7"},
+}
+
+local rOn, shopOn, rCounts = {},{},{}
+for _, r in ipairs(RARITIES) do
+	rOn[r.id]=true
+	if r.sol then shopOn[r.id]=true end
+	rCounts[r.id]=0
+end
+
+crates.ChildRemoved:Connect(function(c) blacklist[c]=nil locked[c]=nil end)
+plr.CharacterAdded:Connect(function(char)
+	refreshChar(char)
+	if noclipOn then
+		for _, p in ipairs(char:GetDescendants()) do
+			if p:IsA("BasePart") then p.CanCollide=false end
+		end
+	end
+end)
+
+-- CRATE HELPERS
+local function crateOk(c)
+	if c:GetAttribute("Open")==true then return false end
+	if locked[c] then return false end
+	if blEnabled and blacklist[c] then return false end
+	if inVault(c) then return false end
+	local r = c:GetAttribute("Rarity")
+	if r==nil then return true end
+	return rOn[math.min(r,8)]==true
+end
+
+local function sortedCrates()
+	local t={}
+	for _, v in ipairs(crates:GetChildren()) do
+		if not v:GetAttribute("PinkVault") and not v:GetAttribute("GreenVault") and crateOk(v) then
+			t[#t+1]=v
+		end
+	end
+	table.sort(t,function(a,b)
+		return (a:GetAttribute("Rarity") or 1)>(b:GetAttribute("Rarity") or 1)
+	end)
+	return t
+end
+
+local function rattempts(rid) return S.OPEN_ATTEMPTS_BASE+math.max(0,rid-2) end
+local function rcollect(rid)
+	if rid<=2 then return 2 elseif rid<=4 then return 3 elseif rid<=6 then return 4 else return 5 end
+end
+
+local function spamE(n)
+	for i=1,n do
+		VIM:SendKeyEvent(true,Enum.KeyCode.E,false,game)
+		task.wait(S.E_PRESS_WAIT)
+		VIM:SendKeyEvent(false,Enum.KeyCode.E,false,game)
+		task.wait(S.E_PRESS_WAIT)
+	end
+end
+
+local function spamEAsync(dur)
+	task.spawn(function()
+		local e=tick()+dur
+		while tick()<e do
+			VIM:SendKeyEvent(true,Enum.KeyCode.E,false,game)
+			task.wait(0.03)
+			VIM:SendKeyEvent(false,Enum.KeyCode.E,false,game)
+			task.wait(0.03)
+		end
+	end)
+end
+
+local function getFCF(root)
+	return CFrame.new(
+		root.CFrame.Position + root.CFrame.LookVector*S.STAND_OFFSET,
+		root.CFrame.Position)
+end
+
+local function wpSpamFn(cb)
+	if not WP then if cb then cb() end return end
+	wpSpam=true
+	task.spawn(function()
+		local t=tick()
+		while wpSpam and tick()-t < S.WAYPOINT_REST do
+			if hrp then hrp.CFrame=CFrame.new(WP) end
+			task.wait(S.WAYPOINT_TP_INTERVAL)
+		end
+		wpSpam=false
+		if cb then cb() end
+	end)
+end
+
+-- FLY
+local function enableFly()
+	if not hrp then return end
+	flyOn=true
+	flyBG=Instance.new("BodyGyro")
+	flyBG.MaxTorque=Vector3.new(1e9,1e9,1e9) flyBG.P=1e5 flyBG.Parent=hrp
+	flyBV=Instance.new("BodyVelocity")
+	flyBV.MaxForce=Vector3.new(1e9,1e9,1e9) flyBV.Velocity=Vector3.zero flyBV.Parent=hrp
+	if humanoid then humanoid.PlatformStand=true end
+	flyConn=RunService.RenderStepped:Connect(function()
+		if not flyOn or not hrp then return end
+		local cf=cam.CFrame local v=Vector3.zero
+		if UIS:IsKeyDown(Enum.KeyCode.W) then v+=cf.LookVector end
+		if UIS:IsKeyDown(Enum.KeyCode.S) then v-=cf.LookVector end
+		if UIS:IsKeyDown(Enum.KeyCode.A) then v-=cf.RightVector end
+		if UIS:IsKeyDown(Enum.KeyCode.D) then v+=cf.RightVector end
+		if UIS:IsKeyDown(Enum.KeyCode.Space) then v+=Vector3.new(0,1,0) end
+		if UIS:IsKeyDown(Enum.KeyCode.LeftControl) then v-=Vector3.new(0,1,0) end
+		if v.Magnitude>0 then v=v.Unit*flySpd end
+		flyBV.Velocity=v flyBG.CFrame=cf
+	end)
+end
+
+local function disableFly()
+	flyOn=false
+	if flyConn then flyConn:Disconnect() flyConn=nil end
+	if flyBV then flyBV:Destroy() flyBV=nil end
+	if flyBG then flyBG:Destroy() flyBG=nil end
+	if humanoid then humanoid.PlatformStand=false end
+end
+
+-- NOCLIP
+local function enableNoclip()
+	noclipOn=true
+	noclipConn=RunService.Stepped:Connect(function()
+		if not noclipOn or not plr.Character then return end
+		for _, p in ipairs(plr.Character:GetDescendants()) do
+			if p:IsA("BasePart") then p.CanCollide=false end
+		end
+	end)
+end
+
+local function disableNoclip()
+	noclipOn=false
+	if noclipConn then noclipConn:Disconnect() noclipConn=nil end
+	if plr.Character then
+		for _, p in ipairs(plr.Character:GetDescendants()) do
+			if p:IsA("BasePart") then p.CanCollide=true end
+		end
+	end
+end
+
+-- HITBOX
+local function destroyBox(p)
+	if hbBoxes[p] then hbBoxes[p]:Destroy() hbBoxes[p]=nil end
+end
+
+local function createBox(p)
+	if not p.Character then return end
+	local ph=p.Character:FindFirstChild("HumanoidRootPart")
+	if not ph then return end
+	destroyBox(p)
+	if hbOpac==0 then return end
+	local s=Instance.new("SelectionBox")
+	s.Adornee=ph s.Color3=Color3.fromRGB(255,50,50)
+	s.LineThickness=0.05 s.SurfaceColor3=Color3.fromRGB(255,0,0)
+	s.SurfaceTransparency=1-(hbOpac/100)
+	s.Parent=cam hbBoxes[p]=s
+end
+
+local function refreshAllBoxes()
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p~=plr then destroyBox(p) if hbOpac>0 then createBox(p) end end
+	end
+end
+
+local function applyHB()
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p~=plr and p.Character then
+			local ph=p.Character:FindFirstChild("HumanoidRootPart")
+			if ph then
+				if not expanded[p] then expanded[p]=ph.Size end
+				ph.Size=Vector3.new(hbSize,hbSize,hbSize)
+				if not hbBoxes[p] and hbOpac>0 then createBox(p)
+				elseif hbBoxes[p] then
+					hbBoxes[p].Adornee=ph
+					hbBoxes[p].SurfaceTransparency=1-(hbOpac/100)
+				end
+			end
+		end
+	end
+end
+
+local function restoreHB()
+	for p,s in pairs(expanded) do
+		if p.Character then
+			local ph=p.Character:FindFirstChild("HumanoidRootPart")
+			if ph then ph.Size=s end
+		end
+		destroyBox(p)
+	end
+	expanded={}
+end
+
+local function enableHB()
+	hitboxOn=true applyHB()
+	hitboxConn=RunService.Heartbeat:Connect(function() if hitboxOn then applyHB() end end)
+end
+
+local function disableHB()
+	hitboxOn=false
+	if hitboxConn then hitboxConn:Disconnect() hitboxConn=nil end
+	restoreHB()
+end
+
+-- ============================================================
+-- UI
+-- ============================================================
+
+local C={
+	bg=Color3.fromRGB(10,8,18), panel=Color3.fromRGB(18,14,32),
+	card=Color3.fromRGB(24,19,40), acc1=Color3.fromRGB(120,40,255),
+	acc2=Color3.fromRGB(180,80,255), acc3=Color3.fromRGB(60,0,180),
+	acc4=Color3.fromRGB(200,100,255), tabOn=Color3.fromRGB(100,35,210),
+	tabOff=Color3.fromRGB(24,19,40), green=Color3.fromRGB(0,170,85),
+	red=Color3.fromRGB(190,45,45), purple=Color3.fromRGB(85,35,135),
+	blue=Color3.fromRGB(75,95,235), orange=Color3.fromRGB(210,115,0),
+	yellow=Color3.fromRGB(175,155,0), textP=Color3.fromRGB(235,215,255),
+	textS=Color3.fromRGB(135,110,170), textD=Color3.fromRGB(65,50,95),
+	slBg=Color3.fromRGB(15,11,26), slFg=Color3.fromRGB(110,35,245),
+	stBg=Color3.fromRGB(20,15,35), div=Color3.fromRGB(40,30,65),
+}
+
+local pGui=plr:WaitForChild("PlayerGui")
+local sg=Instance.new("ScreenGui")
+sg.Name="AAF" sg.ResetOnSpawn=false
+sg.ZIndexBehavior=Enum.ZIndexBehavior.Sibling sg.Parent=pGui
+
+local function cr(p,r)
+	local c=Instance.new("UICorner") c.CornerRadius=UDim.new(0,r or 10) c.Parent=p
+end
+local function sk(p,col,th)
+	local s=Instance.new("UIStroke") s.Color=col or C.div s.Thickness=th or 1 s.Parent=p
+end
+local function fr(par,sz,pos,col,r)
+	local f=Instance.new("Frame")
+	f.Size=sz f.Position=pos or UDim2.new(0,0,0,0)
+	f.BackgroundColor3=col or C.panel f.BorderSizePixel=0 f.Parent=par
+	if r~=false then cr(f,r or 10) end return f
+end
+local function lb(par,txt,sz,pos,col,bold,al,ts)
+	local l=Instance.new("TextLabel")
+	l.Size=sz l.Position=pos l.BackgroundTransparency=1
+	l.Text=txt l.TextColor3=col or C.textP
+	l.Font=bold and Enum.Font.GothamBold or Enum.Font.Gotham
+	l.TextSize=ts or 12 l.TextXAlignment=al or Enum.TextXAlignment.Left
+	l.Parent=par return l
+end
+local function mkBtn(par,txt,sz,pos,col,ts)
+	local b=Instance.new("TextButton")
+	b.Size=sz b.Position=pos b.BackgroundColor3=col or C.purple
+	b.BorderSizePixel=0 b.Text=txt b.TextColor3=Color3.new(1,1,1)
+	b.Font=Enum.Font.GothamBold b.TextSize=ts or 11
+	b.AutoButtonColor=false b.Parent=par cr(b,7) return b
+end
+local function mkSf(par)
+	local s=Instance.new("ScrollingFrame")
+	s.Size=UDim2.new(1,0,1,0) s.BackgroundTransparency=1
+	s.BorderSizePixel=0 s.ScrollBarThickness=3
+	s.ScrollBarImageColor3=C.acc1 s.CanvasSize=UDim2.new(0,0,0,0)
+	s.AutomaticCanvasSize=Enum.AutomaticSize.Y s.Parent=par
+	local l=Instance.new("UIListLayout")
+	l.SortOrder=Enum.SortOrder.LayoutOrder l.Padding=UDim.new(0,7) l.Parent=s
+	local p=Instance.new("UIPadding")
+	p.PaddingLeft=UDim.new(0,10) p.PaddingRight=UDim.new(0,10)
+	p.PaddingTop=UDim.new(0,10) p.PaddingBottom=UDim.new(0,10) p.Parent=s
+	return s
+end
+
+-- MAIN FRAME: 460px wide to fit all 8 tabs
+local GW,GH=460,720
+local mf=fr(sg,UDim2.new(0,GW,0,GH),UDim2.new(0.5,-(GW/2),0.5,-(GH/2)),C.bg,16)
+mf.Active=true mf.Draggable=true mf.ClipsDescendants=true sk(mf,C.acc1,1.5)
+
+local tb=fr(mf,UDim2.new(1,0,0,6),UDim2.new(0,0,0,0),C.acc1,16)
+tb.ZIndex=10
+local tg=Instance.new("UIGradient")
+tg.Color=ColorSequence.new({
+	ColorSequenceKeypoint.new(0,C.acc3),ColorSequenceKeypoint.new(0.4,C.acc2),
+	ColorSequenceKeypoint.new(0.7,C.acc4),ColorSequenceKeypoint.new(1,C.acc3),
+}) tg.Parent=tb
+task.spawn(function()
+	local o=0 while true do o=(o+0.003)%1 tg.Offset=Vector2.new(o,0) task.wait() end
+end)
+
+local hdr=fr(mf,UDim2.new(1,0,0,56),UDim2.new(0,0,0,6),C.panel,0)
+local glow=fr(hdr,UDim2.new(0,240,0,30),UDim2.new(0.5,-120,0,4),C.acc1,15)
+glow.BackgroundTransparency=0.85
+lb(hdr,"ARMORY AUTO FARM",UDim2.new(1,0,0,26),UDim2.new(0,0,0,6),C.acc2,true,Enum.TextXAlignment.Center,18)
+lb(hdr,"by luxity",UDim2.new(1,0,0,14),UDim2.new(0,0,0,30),C.textD,false,Enum.TextXAlignment.Center,10)
+lb(hdr,"discord.gg/bSSTSsyn",UDim2.new(1,0,0,14),UDim2.new(0,0,0,44),C.blue,false,Enum.TextXAlignment.Center,10)
+
+local hdiv=fr(mf,UDim2.new(1,-24,0,1),UDim2.new(0,12,0,62),C.div,false)
+local hdg=Instance.new("UIGradient")
+hdg.Color=ColorSequence.new({
+	ColorSequenceKeypoint.new(0,Color3.new(0,0,0)),ColorSequenceKeypoint.new(0.3,C.acc1),
+	ColorSequenceKeypoint.new(0.7,C.acc2),ColorSequenceKeypoint.new(1,Color3.new(0,0,0)),
+}) hdg.Parent=hdiv
+
+-- TAB BAR
+-- 8 tabs, GW=460, inner=460-20=440, padding 3 each side =434, 7 gaps of 2 = 14, usable = 420
+-- 420/8 = 52.5 -> use 52px per tab
+local TAB_W=52
+local TABS={"Crates","Sell","Shop","Cheats","Stats","Credits","Configs","Settings"}
+local tBtns,tFrames={},{}
+
+local tabBg=fr(mf,UDim2.new(1,-20,0,34),UDim2.new(0,10,0,68),C.panel,10)
+sk(tabBg,C.div,1)
+local tbl=Instance.new("UIListLayout")
+tbl.FillDirection=Enum.FillDirection.Horizontal
+tbl.SortOrder=Enum.SortOrder.LayoutOrder
+tbl.Padding=UDim.new(0,2) tbl.Parent=tabBg
+local tbp=Instance.new("UIPadding")
+tbp.PaddingLeft=UDim.new(0,3) tbp.PaddingRight=UDim.new(0,3)
+tbp.PaddingTop=UDim.new(0,3) tbp.PaddingBottom=UDim.new(0,3) tbp.Parent=tabBg
+
+for i,name in ipairs(TABS) do
+	local b=Instance.new("TextButton")
+	b.Size=UDim2.new(0,TAB_W,1,0)
+	b.BackgroundColor3=C.tabOff b.BorderSizePixel=0
+	b.Text=name b.TextColor3=C.textS
+	b.Font=Enum.Font.GothamBold b.TextSize=7
+	b.AutoButtonColor=false b.LayoutOrder=i b.Parent=tabBg cr(b,7)
+	tBtns[name]=b
+end
+
+local tabArea=fr(mf,UDim2.new(1,-20,0,572),UDim2.new(0,10,0,108),C.panel,12)
+sk(tabArea,C.div,1)
+
+for _,name in ipairs(TABS) do
+	local s=mkSf(tabArea) s.Visible=(name=="Crates") tFrames[name]=s
+end
+
+local tabInd=fr(tabBg,UDim2.new(0,TAB_W,0,3),UDim2.new(0,3,1,-3),C.acc2,2)
+local tig=Instance.new("UIGradient")
+tig.Color=ColorSequence.new({
+	ColorSequenceKeypoint.new(0,C.acc3),ColorSequenceKeypoint.new(1,C.acc4),
+}) tig.Parent=tabInd
+
+local curTab="Crates"
+local function switchTab(name)
+	curTab=name
+	for n,s in pairs(tFrames) do s.Visible=(n==name) end
+	for i,n in ipairs(TABS) do
+		local active=(n==name)
+		TS:Create(tBtns[n],TweenInfo.new(0.18),{
+			BackgroundColor3=active and C.tabOn or C.tabOff,
+			TextColor3=active and C.textP or C.textS,
+		}):Play()
+		if active then
+			TS:Create(tabInd,TweenInfo.new(0.18,Enum.EasingStyle.Quad),{
+				Position=UDim2.new(0,3+(i-1)*(TAB_W+2),1,-3)
+			}):Play()
+		end
+	end
+end
+for _,name in ipairs(TABS) do
+	tBtns[name].MouseButton1Click:Connect(function() switchTab(name) end)
+end
+switchTab("Crates")
+
+local botBar=fr(mf,UDim2.new(1,0,0,20),UDim2.new(0,0,1,-20),C.panel,10)
+lb(botBar,"RCTRL — show/hide  |  v1.8",UDim2.new(1,0,1,0),UDim2.new(0,0,0,0),C.textD,false,Enum.TextXAlignment.Center,9)
+
+local function showGui()
+	guiVis=true mf.Visible=true
+	local p=mf.Position
+	TS:Create(mf,TweenInfo.new(0.3,Enum.EasingStyle.Back,Enum.EasingDirection.Out),{
+		Size=UDim2.new(0,GW,0,GH),
+		Position=UDim2.new(p.X.Scale,p.X.Offset,0.5,-(GH/2)),
+	}):Play()
+end
+local function hideGui()
+	guiVis=false
+	local p=mf.Position
+	local tw=TS:Create(mf,TweenInfo.new(0.22,Enum.EasingStyle.Quad,Enum.EasingDirection.In),{
+		Size=UDim2.new(0,GW,0,0),
+		Position=UDim2.new(p.X.Scale,p.X.Offset,0.5,0),
+	})
+	tw:Play()
+	tw.Completed:Connect(function() if not guiVis then mf.Visible=false end end)
+end
+
+-- CARD/ROW HELPERS
+local function card(par,order)
+	local c=fr(par,UDim2.new(1,0,0,0),UDim2.new(0,0,0,0),C.card,10)
+	c.AutomaticSize=Enum.AutomaticSize.Y c.LayoutOrder=order or 0 sk(c,C.div,1)
+	local p=Instance.new("UIPadding")
+	p.PaddingLeft=UDim.new(0,12) p.PaddingRight=UDim.new(0,12)
+	p.PaddingTop=UDim.new(0,10) p.PaddingBottom=UDim.new(0,10) p.Parent=c
+	local l=Instance.new("UIListLayout")
+	l.SortOrder=Enum.SortOrder.LayoutOrder l.Padding=UDim.new(0,6) l.Parent=c
+	return c
+end
+local function row(par,order,h)
+	local r=fr(par,UDim2.new(1,0,0,h or 28),UDim2.new(0,0,0,0),C.card,0)
+	r.BackgroundTransparency=1 r.LayoutOrder=order or 0 return r
+end
+local function secLbl(par,txt,order)
+	local w=row(par,order,22)
+	local a=fr(w,UDim2.new(0,3,0,16),UDim2.new(0,0,0.5,-8),C.acc1,2)
+	local g=Instance.new("UIGradient")
+	g.Color=ColorSequence.new({
+		ColorSequenceKeypoint.new(0,C.acc2),ColorSequenceKeypoint.new(1,C.acc3),
+	}) g.Rotation=90 g.Parent=a
+	lb(w,txt,UDim2.new(1,-12,1,0),UDim2.new(0,10,0,0),C.acc2,true,Enum.TextXAlignment.Left,11)
+	return w
+end
+local function statRow(par,lbl,order)
+	local r=row(par,order)
+	lb(r,lbl,UDim2.new(0.6,0,1,0),UDim2.new(0,0,0,0),C.textS,false,Enum.TextXAlignment.Left,11)
+	local v=lb(r,"OFF",UDim2.new(0.4,0,1,0),UDim2.new(0.6,0,0,0),C.red,true,Enum.TextXAlignment.Right,11)
+	return v
+end
+local function togRow(par,lbl,col,on,order)
+	local r=row(par,order)
+	lb(r,lbl,UDim2.new(1,-72,1,0),UDim2.new(0,0,0,0),col or C.textP,false,Enum.TextXAlignment.Left,11)
+	local b=Instance.new("TextButton")
+	b.Size=UDim2.new(0,64,0,24) b.Position=UDim2.new(1,-64,0,2)
+	b.BackgroundColor3=on and C.green or C.red
+	b.BorderSizePixel=0 b.Text=on and "ON" or "OFF"
+	b.TextColor3=Color3.new(1,1,1) b.Font=Enum.Font.GothamBold
+	b.TextSize=11 b.AutoButtonColor=false b.Parent=r cr(b,7)
+	return b
+end
+local function bigBtn(par,txt,col,order)
+	local r=row(par,order,36)
+	return mkBtn(r,txt,UDim2.new(1,0,1,0),UDim2.new(0,0,0,0),col,12)
+end
+local function statBox(par,lbl,order)
+	local bx=fr(par,UDim2.new(0,0,0,60),UDim2.new(0,0,0,0),C.stBg,10)
+	bx.AutomaticSize=Enum.AutomaticSize.X bx.LayoutOrder=order or 0 sk(bx,C.div,1)
+	local p=Instance.new("UIPadding")
+	p.PaddingLeft=UDim.new(0,14) p.PaddingRight=UDim.new(0,14)
+	p.PaddingTop=UDim.new(0,7) p.PaddingBottom=UDim.new(0,7) p.Parent=bx
+	local l=Instance.new("UIListLayout")
+	l.SortOrder=Enum.SortOrder.LayoutOrder
+	l.HorizontalAlignment=Enum.HorizontalAlignment.Center l.Parent=bx
+	local n=lb(bx,"0",UDim2.new(0,72,0,28),UDim2.new(0,0,0,0),C.acc2,true,Enum.TextXAlignment.Center,24)
+	n.LayoutOrder=1
+	local nm=lb(bx,lbl,UDim2.new(0,72,0,14),UDim2.new(0,0,0,0),C.textD,false,Enum.TextXAlignment.Center,10)
+	nm.LayoutOrder=2 return n
+end
+
+-- SLIDER
+local function mkSlider(par,lbl,mn,mx,cur,isF,order,onChange)
+	local r=Instance.new("Frame")
+	r.Size=UDim2.new(1,0,0,48) r.BackgroundTransparency=1
+	r.LayoutOrder=order or 0 r.Parent=par
+	lb(r,lbl,UDim2.new(0.62,0,0,19),UDim2.new(0,0,0,0),C.textP,false,Enum.TextXAlignment.Left,12)
+	local vl=lb(r,tostring(cur),UDim2.new(0.38,0,0,19),UDim2.new(0.62,0,0,0),C.acc4,true,Enum.TextXAlignment.Right,12)
+	local tr=fr(r,UDim2.new(1,0,0,14),UDim2.new(0,0,0,26),C.slBg,7) sk(tr,C.div,1)
+	local pct=math.clamp((cur-mn)/(mx-mn),0,1)
+	local fi=fr(tr,UDim2.new(pct,0,1,0),UDim2.new(0,0,0,0),C.slFg,7)
+	local gg=Instance.new("UIGradient")
+	gg.Color=ColorSequence.new({
+		ColorSequenceKeypoint.new(0,C.acc3),ColorSequenceKeypoint.new(1,C.acc4),
+	}) gg.Parent=fi
+	local th=fr(tr,UDim2.new(0,18,0,18),UDim2.new(pct,-9,-0.2,-2),Color3.fromRGB(230,190,255),9)
+	sk(th,C.acc2,1.5)
+	local overlay=Instance.new("TextButton")
+	overlay.Size=UDim2.new(1,0,1,0) overlay.Position=UDim2.new(0,0,0,0)
+	overlay.BackgroundTransparency=1 overlay.Text=""
+	overlay.BorderSizePixel=0 overlay.ZIndex=10 overlay.Parent=tr
+	local drag=false
+	local function upd(sx)
+		local rel=math.clamp((sx-tr.AbsolutePosition.X)/tr.AbsoluteSize.X,0,1)
+		local raw=mn+rel*(mx-mn)
+		local val=isF and (math.round(raw*100)/100) or math.round(raw)
+		val=math.clamp(val,mn,mx)
+		local np=(val-mn)/(mx-mn)
+		fi.Size=UDim2.new(np,0,1,0) th.Position=UDim2.new(np,-9,-0.2,-2)
+		vl.Text=tostring(val) if onChange then onChange(val) end
+	end
+	overlay.MouseButton1Down:Connect(function()
+		drag=true mf.Draggable=false
+		local mp=UIS:GetMouseLocation() upd(mp.X)
+	end)
+	UIS.InputChanged:Connect(function(input)
+		if drag and input.UserInputType==Enum.UserInputType.MouseMovement then
+			upd(input.Position.X)
+		end
+	end)
+	UIS.InputEnded:Connect(function(input)
+		if input.UserInputType==Enum.UserInputType.MouseButton1 and drag then
+			drag=false mf.Draggable=true
+		end
+	end)
+	return r,vl
+end
+
+-- ============================================================
+-- BUILD TABS
+-- ============================================================
+
+-- CRATES TAB
+local cs=tFrames["Crates"]
+local csc=card(cs,1) secLbl(csc,"STATUS",1)
+local cStat=statRow(csc,"Crate opener",2)
+local blCount=statRow(csc,"Skipped locked",3) blCount.Text="0" blCount.TextColor3=C.textS
+local wkVal=statRow(csc,"Active workers",4) wkVal.Text="0" wkVal.TextColor3=C.textS
+local wpStat=statRow(csc,"Waypoint state",5) wpStat.Text="IDLE" wpStat.TextColor3=C.textS
+local tmrVal=statRow(csc,"Next return in",6) tmrVal.Text="--" tmrVal.TextColor3=C.textS
+
+local vc=card(cs,2) secLbl(vc,"VAULT EXCLUSION ZONES",1)
+for i,z in ipairs(VAULTS) do
+	local r=row(vc,i+1,22)
+	fr(r,UDim2.new(0,8,0,8),UDim2.new(0,0,0.5,-4),Color3.fromRGB(255,80,80),4)
+	lb(r,z.name,UDim2.new(0.72,0,1,0),UDim2.new(0,14,0,0),Color3.fromRGB(255,120,120),false,Enum.TextXAlignment.Left,10)
+	lb(r,"shared r",UDim2.new(0.28,0,1,0),UDim2.new(0.72,0,0,0),C.textD,false,Enum.TextXAlignment.Right,10)
+end
+
+local cc=card(cs,3) secLbl(cc,"CONTROLS",1)
+local skipBtn=togRow(cc,"Skip locked crates",C.textP,true,2)
+local wpr=row(cc,3)
+local wpLbl=lb(wpr,"Waypoint: not set",UDim2.new(1,-72,1,0),UDim2.new(0,0,0,0),C.textP,false,Enum.TextXAlignment.Left,11)
+local wpSetBtn=mkBtn(wpr,"Set",UDim2.new(0,64,0,24),UDim2.new(1,-64,0,2),C.purple,11)
+local crateBtn=bigBtn(cc,"Start Crates",C.green,4)
+
+local rfc=card(cs,4) secLbl(rfc,"RARITY FILTER",1)
+local rarityToggleBtns={}
+for i,r in ipairs(RARITIES) do
+	local b=togRow(rfc,r.name,r.color,true,i+1)
+	rarityToggleBtns[r.id]=b
+	local rid=r.id
+	b.MouseButton1Click:Connect(function()
+		rOn[rid]=not rOn[rid]
+		b.Text=rOn[rid] and "ON" or "OFF"
+		b.BackgroundColor3=rOn[rid] and C.green or C.red
+	end)
+end
+
+-- SELL TAB
+local ss=tFrames["Sell"]
+local ssc=card(ss,1) secLbl(ssc,"STATUS",1)
+local sellStat=statRow(ssc,"Auto sell",2)
+local soldVal=statRow(ssc,"Total sold",3) soldVal.Text="0" soldVal.TextColor3=C.textS
+local scc=card(ss,2) secLbl(scc,"CONTROLS",1)
+local sellBtn=bigBtn(scc,"Start Selling",C.green,2)
+local sic=card(ss,3) secLbl(sic,"INFO",1)
+local sir=row(sic,2,32)
+local sellInfoLbl=lb(sir,"Scans "..S.MAX_SLOTS.." slots every "..S.SELL_INTERVAL.."s",UDim2.new(1,0,1,0),UDim2.new(0,0,0,0),C.textS,false,Enum.TextXAlignment.Left,10)
+
+-- SHOP TAB
+local shs=tFrames["Shop"]
+local shsc=card(shs,1) secLbl(shsc,"STATUS",1)
+local shopStat=statRow(shsc,"Solution buyer",2)
+local boughtVal=statRow(shsc,"Total bought",3) boughtVal.Text="0" boughtVal.TextColor3=C.textS
+local shcc=card(shs,2) secLbl(shcc,"CONTROLS",1)
+local shopBtn=bigBtn(shcc,"Start Buying",C.green,2)
+local shrc=card(shs,3) secLbl(shrc,"BUY SOLUTIONS",1)
+local shopToggleBtns={}
+for i,r in ipairs(RARITIES) do
+	if r.sol then
+		local b=togRow(shrc,r.name,r.color,true,i+1)
+		shopToggleBtns[r.id]=b
+		local rid=r.id
+		b.MouseButton1Click:Connect(function()
+			shopOn[rid]=not shopOn[rid]
+			b.Text=shopOn[rid] and "ON" or "OFF"
+			b.BackgroundColor3=shopOn[rid] and C.green or C.red
+		end)
+	end
+end
+
+-- CHEATS TAB
+local ch=tFrames["Cheats"]
+local fc=card(ch,1) secLbl(fc,"FLY MODE",1)
+local flyStat=statRow(fc,"Status",2) flyStat.TextColor3=C.red
+local _,flySpeedVl=mkSlider(fc,"Fly speed",10,300,flySpd,false,3,function(v) flySpd=v end)
+local fbr=row(fc,4)
+lb(fbr,"Toggle keybind",UDim2.new(1,-82,1,0),UDim2.new(0,0,0,0),C.textS,false,Enum.TextXAlignment.Left,11)
+local flyKB=mkBtn(fbr,"F",UDim2.new(0,74,0,24),UDim2.new(1,-74,0,2),C.purple,11)
+local flyBtn=bigBtn(fc,"Enable Fly",C.green,5)
+
+local nc=card(ch,2) secLbl(nc,"NOCLIP",1)
+local noclipStat=statRow(nc,"Status",2) noclipStat.TextColor3=C.red
+local nbr=row(nc,3)
+lb(nbr,"Toggle keybind",UDim2.new(1,-82,1,0),UDim2.new(0,0,0,0),C.textS,false,Enum.TextXAlignment.Left,11)
+local noclipKB=mkBtn(nbr,"N",UDim2.new(0,74,0,24),UDim2.new(1,-74,0,2),C.purple,11)
+local noclipBtn=bigBtn(nc,"Enable Noclip",C.green,4)
+
+local hc=card(ch,3) secLbl(hc,"HITBOX EXPANDER",1)
+local hbStat=statRow(hc,"Status",2) hbStat.TextColor3=C.red
+local _,hbSizeVl=mkSlider(hc,"Hitbox size (studs)",2,60,hbSize,false,3,function(v)
+	hbSize=v
+	if hitboxOn then
+		for p in pairs(expanded) do
+			if p.Character then
+				local ph=p.Character:FindFirstChild("HumanoidRootPart")
+				if ph then ph.Size=Vector3.new(v,v,v) end
+			end
+		end
+	end
+end)
+local _,hbOpacVl=mkSlider(hc,"Hitbox visibility %",0,100,hbOpac,false,4,function(v)
+	hbOpac=v if hitboxOn then refreshAllBoxes() applyHB() end
+end)
+local hbr=row(hc,5)
+lb(hbr,"Toggle keybind",UDim2.new(1,-82,1,0),UDim2.new(0,0,0,0),C.textS,false,Enum.TextXAlignment.Left,11)
+local hitboxKB=mkBtn(hbr,"H",UDim2.new(0,74,0,24),UDim2.new(1,-74,0,2),C.purple,11)
+local hitboxBtn=bigBtn(hc,"Enable Hitbox",C.green,6)
+
+local ic=card(ch,4) secLbl(ic,"FLY CONTROLS",1)
+local ir=row(ic,2,52)
+lb(ir,"W/A/S/D — move  |  SPACE — up\nLCTRL — down  |  speed slider above",UDim2.new(1,0,1,0),UDim2.new(0,0,0,0),C.textS,false,Enum.TextXAlignment.Left,10)
+
+-- STATS TAB
+local st=tFrames["Stats"]
+local bsc=card(st,1) secLbl(bsc,"SESSION TOTALS",1)
+local bnr=row(bsc,2,66)
+local bnl=Instance.new("UIListLayout")
+bnl.FillDirection=Enum.FillDirection.Horizontal
+bnl.SortOrder=Enum.SortOrder.LayoutOrder bnl.Padding=UDim.new(0,8) bnl.Parent=bnr
+local stCrates=statBox(bnr,"Crates",1)
+local stSold=statBox(bnr,"Sold",2)
+local stBought=statBox(bnr,"Bought",3)
+
+local rc=card(st,2) secLbl(rc,"LIVE RATES",1)
+local cpm=statRow(rc,"Crates / min",2) cpm.Text="0" cpm.TextColor3=C.textS
+local upt=statRow(rc,"Session uptime",3) upt.Text="0:00" upt.TextColor3=C.textS
+
+local rbc=card(st,3) secLbl(rbc,"RARITY BREAKDOWN",1)
+local rLbls={}
+for i,r in ipairs(RARITIES) do
+	local rr=row(rbc,i+1)
+	fr(rr,UDim2.new(0,8,0,8),UDim2.new(0,0,0.5,-4),r.color,4)
+	lb(rr,r.name,UDim2.new(0.55,0,1,0),UDim2.new(0,14,0,0),r.color,false,Enum.TextXAlignment.Left,11)
+	local v=lb(rr,"0",UDim2.new(0.45,0,1,0),UDim2.new(0.55,0,0,0),C.textS,true,Enum.TextXAlignment.Right,11)
+	rLbls[r.id]=v
+end
+
+local rsc=card(st,4)
+local rstBtn=bigBtn(rsc,"Reset Stats",C.orange,1)
+rstBtn.MouseButton1Click:Connect(function()
+	tCrates=0 tSold=0 tBought=0 scriptT=tick()
+	for rid in pairs(rCounts) do rCounts[rid]=0 end
+	stCrates.Text="0" stSold.Text="0" stBought.Text="0" cpm.Text="0"
+	for _,l in pairs(rLbls) do l.Text="0" end
+end)
+task.spawn(function()
+	while true do
+		task.wait(1)
+		local e=tick()-scriptT
+		upt.Text=string.format("%d:%02d",math.floor(e/60),math.floor(e%60))
+		cpm.Text=string.format("%.1f",tCrates/math.max(1,e/60))
+		stCrates.Text=tostring(tCrates)
+		stSold.Text=tostring(tSold)
+		stBought.Text=tostring(tBought)
+	end
+end)
+
+-- CREDITS TAB
+local crd=tFrames["Credits"]
+local crc=card(crd,1) secLbl(crc,"CREDITS",1)
+local CREDS={
+	{name="luxity",  role="Script Author", color=C.acc2},
+	{name="phobia",  role="Contributor",   color=Color3.fromRGB(200,100,255)},
+	{name="angel",   role="Contributor",   color=Color3.fromRGB(100,180,255)},
+	{name="salvaged",role="Contributor",   color=Color3.fromRGB(100,255,180)},
+}
+for i,c in ipairs(CREDS) do
+	local r=row(crc,i+1,38)
+	fr(r,UDim2.new(0,4,0,30),UDim2.new(0,0,0.5,-15),c.color,2)
+	lb(r,c.name,UDim2.new(0.55,0,0,20),UDim2.new(0,12,0,2),c.color,true,Enum.TextXAlignment.Left,13)
+	lb(r,c.role,UDim2.new(0.55,0,0,16),UDim2.new(0,12,0,22),C.textD,false,Enum.TextXAlignment.Left,10)
+end
+local dc=card(crd,2) secLbl(dc,"DISCORD",1)
+local dr=row(dc,2,36)
+lb(dr,"discord.gg/bSSTSsyn",UDim2.new(1,-80,1,0),UDim2.new(0,0,0,0),C.blue,false,Enum.TextXAlignment.Left,12)
+local cpyBtn=mkBtn(dr,"Copy",UDim2.new(0,72,0,26),UDim2.new(1,-72,0,5),C.blue,11)
+cpyBtn.MouseButton1Click:Connect(function()
+	if setclipboard then
+		setclipboard("https://discord.gg/bSSTSsyn")
+		cpyBtn.Text="Copied!" cpyBtn.BackgroundColor3=C.green
+		task.delay(2,function() cpyBtn.Text="Copy" cpyBtn.BackgroundColor3=C.blue end)
+	else cpyBtn.Text="No clipboard" task.delay(2,function() cpyBtn.Text="Copy" end) end
+end)
+local vc2=card(crd,3) secLbl(vc2,"VERSION",1)
+local vr=row(vc2,2,22)
+lb(vr,"Armory Auto Farm  v1.8",UDim2.new(1,0,1,0),UDim2.new(0,0,0,0),C.textS,false,Enum.TextXAlignment.Left,11)
+
+-- CONFIGS TAB
+local cfg=tFrames["Configs"]
+
+local function saveConfig(name)
+	if not writefile then return false,"No writefile" end
+	local data={
+		S={}, rOn={}, shopOn={},
+		VAULT_RADIUS=VAULT_RADIUS,
+		flySpd=flySpd, hbSize=hbSize, hbOpac=hbOpac,
+		blEnabled=blEnabled,
+	}
+	for k,v in pairs(S) do data.S[k]=v end
+	for k,v in pairs(rOn) do data.rOn[tostring(k)]=v end
+	for k,v in pairs(shopOn) do data.shopOn[tostring(k)]=v end
+	local ok,err=pcall(function()
+		local HS=game:GetService("HttpService")
+		writefile(name..".json", HS:JSONEncode(data))
+	end)
+	return ok, err
+end
+
+local function loadConfig(name)
+	if not readfile then return false,"No readfile" end
+	local ok,data=pcall(function()
+		local HS=game:GetService("HttpService")
+		return HS:JSONDecode(readfile(name..".json"))
+	end)
+	if not ok or not data then return false,"File not found" end
+	-- Apply S
+	if data.S then for k,v in pairs(data.S) do if S[k]~=nil then S[k]=v end end end
+	-- Apply rarities
+	if data.rOn then
+		for k,v in pairs(data.rOn) do
+			local id=tonumber(k) if id then rOn[id]=v end
+		end
+	end
+	if data.shopOn then
+		for k,v in pairs(data.shopOn) do
+			local id=tonumber(k) if id then shopOn[id]=v end
+		end
+	end
+	if data.VAULT_RADIUS then VAULT_RADIUS=data.VAULT_RADIUS end
+	if data.flySpd then flySpd=data.flySpd end
+	if data.hbSize then hbSize=data.hbSize end
+	if data.hbOpac then hbOpac=data.hbOpac end
+	if data.blEnabled~=nil then blEnabled=data.blEnabled end
+	return true
+end
+
+local function listConfigs()
+	if not listfiles then return {} end
+	local list={}
+	local ok,files=pcall(listfiles,"")
+	if ok then
+		for _,f in ipairs(files) do
+			local name=f:match("(.+)%.json$")
+			if name and name:sub(1,4)~="sys_" then
+				list[#list+1]=name
+			end
+		end
+	end
+	return list
+end
+
+-- Config UI
+local cfgSaveCard=card(cfg,1) secLbl(cfgSaveCard,"SAVE CONFIG",1)
+
+local cfgNameRow=row(cfgSaveCard,2,32)
+local cfgNameBox=Instance.new("TextBox")
+cfgNameBox.Size=UDim2.new(1,0,1,0) cfgNameBox.BackgroundColor3=C.slBg
+cfgNameBox.BorderSizePixel=0 cfgNameBox.Text="myconfig"
+cfgNameBox.TextColor3=C.textP cfgNameBox.Font=Enum.Font.Gotham
+cfgNameBox.TextSize=11 cfgNameBox.PlaceholderText="Config name..."
+cfgNameBox.PlaceholderColor3=C.textD cfgNameBox.Parent=cfgNameRow cr(cfgNameBox,6)
+
+local cfgStatusRow=row(cfgSaveCard,3,22)
+local cfgStatus=lb(cfgStatusRow,"Ready",UDim2.new(1,0,1,0),UDim2.new(0,0,0,0),C.textS,false,Enum.TextXAlignment.Left,10)
+
+local cfgBtnRow=row(cfgSaveCard,4,32)
+local cfgBtnL=Instance.new("UIListLayout")
+cfgBtnL.FillDirection=Enum.FillDirection.Horizontal
+cfgBtnL.SortOrder=Enum.SortOrder.LayoutOrder
+cfgBtnL.Padding=UDim.new(0,6) cfgBtnL.Parent=cfgBtnRow
+
+local saveBtn=mkBtn(cfgBtnRow,"Save",UDim2.new(0,90,1,0),UDim2.new(0,0,0,0),C.green,11)
+saveBtn.LayoutOrder=1
+local loadBtn=mkBtn(cfgBtnRow,"Load",UDim2.new(0,90,1,0),UDim2.new(0,0,0,0),C.purple,11)
+loadBtn.LayoutOrder=2
+local delBtn=mkBtn(cfgBtnRow,"Delete",UDim2.new(0,90,1,0),UDim2.new(0,0,0,0),C.red,11)
+delBtn.LayoutOrder=3
+
+-- Config list
+local cfgListCard=card(cfg,2) secLbl(cfgListCard,"SAVED CONFIGS",1)
+
+local cfgListSf=Instance.new("ScrollingFrame")
+cfgListSf.Size=UDim2.new(1,0,0,120)
+cfgListSf.BackgroundColor3=C.slBg cfgListSf.BorderSizePixel=0
+cfgListSf.ScrollBarThickness=3 cfgListSf.ScrollBarImageColor3=C.acc1
+cfgListSf.CanvasSize=UDim2.new(0,0,0,0) cfgListSf.AutomaticCanvasSize=Enum.AutomaticSize.Y
+cfgListSf.LayoutOrder=2 cfgListSf.Parent=cfgListCard cr(cfgListSf,6)
+local cfgListL=Instance.new("UIListLayout")
+cfgListL.SortOrder=Enum.SortOrder.LayoutOrder cfgListL.Padding=UDim.new(0,3) cfgListL.Parent=cfgListSf
+local cfgListPad=Instance.new("UIPadding")
+cfgListPad.PaddingLeft=UDim.new(0,4) cfgListPad.PaddingRight=UDim.new(0,4)
+cfgListPad.PaddingTop=UDim.new(0,4) cfgListPad.PaddingBottom=UDim.new(0,4) cfgListPad.Parent=cfgListSf
+
+local refreshBtn=bigBtn(cfgListCard,"Refresh List",C.acc1,3)
+
+local function refreshCfgList()
+	for _,c in ipairs(cfgListSf:GetChildren()) do
+		if c:IsA("TextButton") then c:Destroy() end
+	end
+	local list=listConfigs()
+	if #list==0 then
+		local l=lb(cfgListSf,"No configs saved yet",UDim2.new(1,0,0,22),UDim2.new(0,0,0,0),C.textD,false,Enum.TextXAlignment.Center,10)
+		l.LayoutOrder=1
+	else
+		for i,name in ipairs(list) do
+			local b=mkBtn(cfgListSf,name,UDim2.new(1,0,0,24),UDim2.new(0,0,0,0),C.btnPurp or C.purple,10)
+			b.LayoutOrder=i
+			b.MouseButton1Click:Connect(function() cfgNameBox.Text=name end)
+		end
+	end
+end
+
+refreshBtn.MouseButton1Click:Connect(refreshCfgList)
+refreshCfgList()
+
+local function setCfgStatus(msg,col)
+	cfgStatus.Text=msg cfgStatus.TextColor3=col or C.textS
+	task.delay(3,function()
+		if cfgStatus.Text==msg then cfgStatus.Text="Ready" cfgStatus.TextColor3=C.textS end
+	end)
+end
+
+saveBtn.MouseButton1Click:Connect(function()
+	local name=cfgNameBox.Text
+	if name=="" then setCfgStatus("Enter a name first",C.red) return end
+	local ok,err=saveConfig(name)
+	if ok then
+		setCfgStatus("Saved: "..name,C.green) refreshCfgList()
+	else
+		setCfgStatus("Save failed: "..(err or ""),C.red)
+	end
+end)
+
+loadBtn.MouseButton1Click:Connect(function()
+	local name=cfgNameBox.Text
+	if name=="" then setCfgStatus("Enter a name first",C.red) return end
+	local ok,err=loadConfig(name)
+	if ok then
+		setCfgStatus("Loaded: "..name,C.green)
+		-- Update skip button visual
+		skipBtn.Text=blEnabled and "ON" or "OFF"
+		skipBtn.BackgroundColor3=blEnabled and C.green or C.red
+	else
+		setCfgStatus("Load failed: "..(err or ""),C.red)
+	end
+end)
+
+delBtn.MouseButton1Click:Connect(function()
+	local name=cfgNameBox.Text
+	if name=="" then setCfgStatus("Enter a name first",C.red) return end
+	if deletefile then
+		local ok=pcall(function() deletefile(name..".json") end)
+		if ok then setCfgStatus("Deleted: "..name,C.orange) refreshCfgList()
+		else setCfgStatus("Delete failed",C.red) end
+	else setCfgStatus("No deletefile support",C.red) end
+end)
+
+-- Info card
+local cfgInfoCard=card(cfg,3) secLbl(cfgInfoCard,"INFO",1)
+local cfgInfoRow=row(cfgInfoCard,2,52)
+lb(cfgInfoRow,
+	"Configs saved to executor workspace\nas .json files. Contains all settings,\nrarity filters, and cheat values.",
+	UDim2.new(1,0,1,0),UDim2.new(0,0,0,0),C.textS,false,Enum.TextXAlignment.Left,10)
+
+-- SETTINGS TAB
+local set=tFrames["Settings"]
+local csc2=card(set,1) secLbl(csc2,"CRATE SETTINGS",1)
+mkSlider(csc2,"Workers (parallel)",   1,  6,  S.NUM_WORKERS,        false,2, function(v) S.NUM_WORKERS=v end)
+mkSlider(csc2,"Crate run time (s)",   10, 180,S.CRATE_RUN_DURATION, false,3, function(v) S.CRATE_RUN_DURATION=v end)
+mkSlider(csc2,"Waypoint rest (s)",    2,  30, S.WAYPOINT_REST,      false,4, function(v) S.WAYPOINT_REST=v end)
+mkSlider(csc2,"Waypoint TP count",    1,  20, S.WAYPOINT_TP_COUNT,  false,5, function(v) S.WAYPOINT_TP_COUNT=v end)
+mkSlider(csc2,"Waypoint TP interval", 0.01,0.2,S.WAYPOINT_TP_INTERVAL,true,6,function(v) S.WAYPOINT_TP_INTERVAL=v end)
+mkSlider(csc2,"Stand offset (studs)", 1,  8,  S.STAND_OFFSET,       false,7, function(v) S.STAND_OFFSET=v end)
+mkSlider(csc2,"Collect trips",        1,  8,  S.COLLECT_TRIPS,      false,8, function(v) S.COLLECT_TRIPS=v end)
+mkSlider(csc2,"Open wait (s)",        0.5,3,  S.OPEN_WAIT,          true, 9, function(v) S.OPEN_WAIT=v end)
+mkSlider(csc2,"Collect wait (s)",     0.01,0.2,S.COLLECT_WAIT,      true, 10,function(v) S.COLLECT_WAIT=v end)
+mkSlider(csc2,"TP settle (s)",        0.01,0.1,S.TP_SETTLE,         true, 11,function(v) S.TP_SETTLE=v end)
+mkSlider(csc2,"E press wait (s)",     0.01,0.1,S.E_PRESS_WAIT,      true, 12,function(v) S.E_PRESS_WAIT=v end)
+mkSlider(csc2,"Stuck timeout (s)",    5,  30, S.STUCK_TIMEOUT,      false,13,function(v) S.STUCK_TIMEOUT=v end)
+mkSlider(csc2,"Base open attempts",   1,  5,  S.OPEN_ATTEMPTS_BASE, false,14,function(v) S.OPEN_ATTEMPTS_BASE=v end)
+mkSlider(csc2,"Vault exclude radius", 10, 200,VAULT_RADIUS,         false,15,function(v) VAULT_RADIUS=v end)
+
+local ssc2=card(set,2) secLbl(ssc2,"SELL SETTINGS",1)
+mkSlider(ssc2,"Sell interval (s)",1,30,S.SELL_INTERVAL,false,2,function(v)
+	S.SELL_INTERVAL=v sellInfoLbl.Text="Scans "..S.MAX_SLOTS.." slots every "..v.."s"
+end)
+mkSlider(ssc2,"Max slots to scan",5,100,S.MAX_SLOTS,false,3,function(v)
+	S.MAX_SLOTS=v sellInfoLbl.Text="Scans "..v.." slots every "..S.SELL_INTERVAL.."s"
+end)
+
+-- ============================================================
+-- KEYBINDS + CHEAT BUTTONS
+-- ============================================================
+
+local function kcName(kc) return tostring(kc):match("KeyCode%.(.+)") or tostring(kc) end
+
+flyKB.Text=kcName(KB.fly) noclipKB.Text=kcName(KB.noclip) hitboxKB.Text=kcName(KB.hitbox)
+
+local function startBind(which,b)
+	binding=which b.Text="Press key..." b.BackgroundColor3=C.yellow
+end
+flyKB.MouseButton1Click:Connect(function()    startBind("fly",flyKB)       end)
+noclipKB.MouseButton1Click:Connect(function() startBind("noclip",noclipKB) end)
+hitboxKB.MouseButton1Click:Connect(function() startBind("hitbox",hitboxKB) end)
+
+local function updFly()
+	flyStat.Text=flyOn and "ON" or "OFF" flyStat.TextColor3=flyOn and C.green or C.red
+	flyBtn.Text=flyOn and "Disable Fly" or "Enable Fly"
+	flyBtn.BackgroundColor3=flyOn and C.red or C.green
+end
+local function updNoclip()
+	noclipStat.Text=noclipOn and "ON" or "OFF" noclipStat.TextColor3=noclipOn and C.green or C.red
+	noclipBtn.Text=noclipOn and "Disable Noclip" or "Enable Noclip"
+	noclipBtn.BackgroundColor3=noclipOn and C.red or C.green
+end
+local function updHB()
+	hbStat.Text=hitboxOn and "ON" or "OFF" hbStat.TextColor3=hitboxOn and C.green or C.red
+	hitboxBtn.Text=hitboxOn and "Disable Hitbox" or "Enable Hitbox"
+	hitboxBtn.BackgroundColor3=hitboxOn and C.red or C.green
+end
+
+flyBtn.MouseButton1Click:Connect(function()
+	if flyOn then disableFly() else enableFly() end updFly()
+end)
+noclipBtn.MouseButton1Click:Connect(function()
+	if noclipOn then disableNoclip() else enableNoclip() end updNoclip()
+end)
+hitboxBtn.MouseButton1Click:Connect(function()
+	if hitboxOn then disableHB() else enableHB() end updHB()
+end)
+
+UIS.InputBegan:Connect(function(input,gp)
+	if binding and input.UserInputType==Enum.UserInputType.Keyboard then
+		local kc=input.KeyCode
+		if kc~=Enum.KeyCode.Escape then
+			KB[binding]=kc
+			if binding=="fly"    then flyKB.Text=kcName(kc)    flyKB.BackgroundColor3=C.purple    end
+			if binding=="noclip" then noclipKB.Text=kcName(kc) noclipKB.BackgroundColor3=C.purple end
+			if binding=="hitbox" then hitboxKB.Text=kcName(kc) hitboxKB.BackgroundColor3=C.purple end
+		else
+			flyKB.BackgroundColor3=C.purple noclipKB.BackgroundColor3=C.purple hitboxKB.BackgroundColor3=C.purple
+		end
+		binding=nil return
+	end
+	if gp then return end
+	local kc=input.KeyCode
+	if kc==Enum.KeyCode.RightControl then if guiVis then hideGui() else showGui() end end
+	if kc==KB.fly    then if flyOn    then disableFly()    else enableFly()    end updFly()    end
+	if kc==KB.noclip then if noclipOn then disableNoclip() else enableNoclip() end updNoclip() end
+	if kc==KB.hitbox then if hitboxOn then disableHB()     else enableHB()     end updHB()     end
+end)
+
+-- MISC
+wpSetBtn.MouseButton1Click:Connect(function()
+	if hrp then WP=hrp.Position wpLbl.Text="Waypoint: set" wpLbl.TextColor3=C.green end
+end)
+skipBtn.MouseButton1Click:Connect(function()
+	blEnabled=not blEnabled
+	skipBtn.Text=blEnabled and "ON" or "OFF"
+	skipBtn.BackgroundColor3=blEnabled and C.green or C.red
+end)
+task.spawn(function()
+	while true do
+		local p=game:GetService("ProximityPromptService").PromptShown:Wait()
+		if crateRun and not cratePause then fireproximityprompt(p) end
+		task.wait()
+	end
+end)
+
+-- SELL
+local function doSell()
+	sellRun=true tSold=0
+	task.spawn(function()
+		while sellRun do
+			for i=1,S.MAX_SLOTS do
+				if not sellRun then break end
+				pcall(function() sellRemote:InvokeServer({[1]=tostring(i)}) end)
+				task.wait(0.05)
+			end
+			tSold+=1 soldVal.Text=tostring(tSold)
+			task.wait(S.SELL_INTERVAL)
+		end
+	end)
+end
+
+local sellDb=false
+sellBtn.MouseButton1Click:Connect(function()
+	if sellDb then return end sellDb=true
+	if not sellRun then
+		doSell() sellBtn.Text="Stop Selling" sellBtn.BackgroundColor3=C.red
+		sellStat.Text="ON" sellStat.TextColor3=C.green
+	else
+		sellRun=false sellBtn.Text="Start Selling" sellBtn.BackgroundColor3=C.green
+		sellStat.Text="OFF" sellStat.TextColor3=C.red
+	end
+	task.wait(0.2) sellDb=false
+end)
+
+-- SHOP
+local function doShop()
+	shopRun=true tBought=0
+	task.spawn(function()
+		while shopRun do
+			for _,r in ipairs(RARITIES) do
+				if not shopRun then break end
+				if r.sol and shopOn[r.id] then
+					pcall(function() shopRemote:InvokeServer(r.sol,r.id) end)
+					tBought+=1 boughtVal.Text=tostring(tBought)
+					task.wait(0.1)
+				end
+			end
+			task.wait(1)
+		end
+	end)
+end
+
+local shopDb=false
+shopBtn.MouseButton1Click:Connect(function()
+	if shopDb then return end shopDb=true
+	if not shopRun then
+		doShop() shopBtn.Text="Stop Buying" shopBtn.BackgroundColor3=C.red
+		shopStat.Text="ON" shopStat.TextColor3=C.green
+	else
+		shopRun=false shopBtn.Text="Start Buying" shopBtn.BackgroundColor3=C.green
+		shopStat.Text="OFF" shopStat.TextColor3=C.red
+	end
+	task.wait(0.2) shopDb=false
+end)
+
+-- CRATE WORKER
+local function worker()
+	local lastCF,lastRoot=nil,nil
+	while crateRun do
+		if cratePause then task.wait(0.1) continue end
+
+		local sc=sortedCrates()
+		local target=nil
+		for _,v in ipairs(sc) do
+			if not locked[v] then target=v locked[v]=true break end
+		end
+
+		if not target then task.wait(0.3) continue end
+
+		local root=target:FindFirstChild("Root")
+		if not root or not hrp then
+			locked[target]=nil task.wait(0.1) continue
+		end
+
+		local rid=math.min(target:GetAttribute("Rarity") or 1,8)
+		local maxA=rattempts(rid)
+		local colT=math.min(rcollect(rid),S.COLLECT_TRIPS)
+		local opened=false
+		local attempts=0
+		local st=tick()
+
+		activeW+=1 wkVal.Text=tostring(activeW)
+
+		while crateRun and not cratePause and not opened and attempts<maxA do
+			if tick()-st>=S.STUCK_TIMEOUT then break end
+			attempts+=1
+
+			-- Teleport directly to front of crate
+			local cf=getFCF(root)
+			hrp.CFrame=cf
+			task.wait(S.TP_SETTLE)
+
+			-- Face the crate with camera
+			pcall(function()
+				cam.CFrame=CFrame.lookAt(cam.CFrame.Position,root.CFrame.Position)
+			end)
+
+			-- Fire proximity prompt
+			local pr=root:FindFirstChild("Prompt")
+			if pr then
+				pcall(function() fireproximityprompt(pr) end)
+			end
+
+			-- Dual E spam
+			spamEAsync(S.OPEN_WAIT)
+			spamE(5)
+			task.wait(S.OPEN_WAIT)
+			spamE(3)
+
+			-- Check if opened
+			if target:GetAttribute("Open")==true then
+				opened=true
+				rCounts[rid]=(rCounts[rid] or 0)+1
+				if rLbls[rid] then rLbls[rid].Text=tostring(rCounts[rid]) end
+				tCrates+=1 stCrates.Text=tostring(tCrates)
+
+				-- Collect loot from previous crate
+				if lastCF and lastRoot then
+					for i=1,colT do
+						if not crateRun or cratePause then break end
+						-- Go back to previous
+						hrp.CFrame=lastCF
+						task.wait(S.COLLECT_WAIT)
+						pcall(function()
+							cam.CFrame=CFrame.lookAt(cam.CFrame.Position,lastRoot.CFrame.Position)
+						end)
+						spamE(3)
+						task.wait(S.COLLECT_WAIT)
+						-- Return to current
+						hrp.CFrame=cf
+						task.wait(S.COLLECT_WAIT)
+						pcall(function()
+							cam.CFrame=CFrame.lookAt(cam.CFrame.Position,root.CFrame.Position)
+						end)
+						spamE(3)
+						task.wait(S.COLLECT_WAIT)
+					end
+				end
+				lastCF=cf lastRoot=root
+			end
+		end
+
+		if not opened and not cratePause then
+			blacklist[target]=tick()
+			local cnt=0 for _ in pairs(blacklist) do cnt+=1 end
+			blCount.Text=tostring(cnt)
+		end
+
+		activeW-=1 wkVal.Text=tostring(math.max(0,activeW))
+		locked[target]=nil
+		task.wait(0.05)
+	end
+end
+
+-- CRATE MAIN
+local function startCrates()
+	crateRun=true cratePause=false
+	blacklist={} blCount.Text="0" activeW=0 locked={}
+	for i=1,S.NUM_WORKERS do task.spawn(worker) end
+
+	task.spawn(function()
+		local ses=tick()
+		task.spawn(function()
+			while crateRun do
+				if not cratePause then
+					local rem=math.max(0,S.CRATE_RUN_DURATION-(tick()-ses))
+					tmrVal.Text=math.ceil(rem).."s"
+				else tmrVal.Text="--" end
+				task.wait(1)
+			end
+			tmrVal.Text="--"
+		end)
+		while crateRun do
+			task.wait(1)
+			if not cratePause and tick()-ses>=S.CRATE_RUN_DURATION then
+				cratePause=true locked={}
+				local ws=tick()
+				while activeW>0 and tick()-ws<3 do task.wait(0.1) end
+				activeW=0 wkVal.Text="0"
+				wpStat.Text="SPAMMING WAYPOINT" wpStat.TextColor3=C.acc2
+				wpSpamFn(function()
+					cratePause=false ses=tick() locked={}
+					wpStat.Text="CRATING" wpStat.TextColor3=C.green
+				end)
+			end
+			if not cratePause then wpStat.Text="CRATING" wpStat.TextColor3=C.green end
+		end
+	end)
+end
+
+local crateDb=false
+crateBtn.MouseButton1Click:Connect(function()
+	if crateDb then return end crateDb=true
+	if not crateRun then
+		startCrates()
+		crateBtn.Text="Stop Crates" crateBtn.BackgroundColor3=C.red
+		cStat.Text="ON" cStat.TextColor3=C.green
+	else
+		crateRun=false cratePause=false wpSpam=false
+		if WP and hrp then
+			wpStat.Text="RETURNING" wpStat.TextColor3=C.acc2
+			for i=1,S.WAYPOINT_TP_COUNT do hrp.CFrame=CFrame.new(WP) task.wait() end
+		end
+		crateBtn.Text="Start Crates" crateBtn.BackgroundColor3=C.green
+		cStat.Text="OFF" cStat.TextColor3=C.red
+		wpStat.Text="IDLE" wpStat.TextColor3=C.textS
+		tmrVal.Text="--" wkVal.Text="0" activeW=0 locked={}
+	end
+	task.wait(0.2) crateDb=false
+end)
